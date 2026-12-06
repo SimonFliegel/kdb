@@ -25,6 +25,7 @@ class Entity:
     description: str = ""
     aliases: list[str] = field(default_factory=list)
     language: str = "en"
+    url: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

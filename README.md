@@ -68,6 +68,30 @@ EOF
 kdb lookup "Douglas Adams" --claims
 ```
 
+## Python API (Importable in Other Projects)
+
+Install `kdb` into any project's virtualenv (`pip install -e /path/to/kdb`) and import it directly:
+
+```python
+import kdb
+from kdb import CheckStatus
+
+with kdb.open_db("knowledge.db") as kb:
+    # Single fact check
+    res = kb.check("Douglas Adams", "place of birth", "Cambridge")
+    assert res.status == CheckStatus.SUPPORTED
+
+    # Batch check (accepts FactQuery, (subject, predicate, object) tuples, or dicts)
+    results = kb.check_batch([
+        ("France", "capital", "Berlin"),
+        {"subject": "United Kingdom", "predicate": "capital", "object": "London"},
+    ])
+
+    # Fast existence check (useful for pseudo-word / hallucination detection)
+    is_known = kb.exists("Douglas Adams")       # True
+    is_fake = kb.exists("Flibbertigibbetium")   # False
+```
+
 ## Updating Dumps
 
 Use either `kdb update` or the standalone `scripts/update_dump.py` script (friendly for cron/CI).

@@ -38,6 +38,10 @@ class TestSQLiteKnowledgeStore(unittest.TestCase):
                 self.assertEqual(store.find_entities("douglas adams")[0].external_id, "Q42")
                 self.assertEqual(store.find_entities("DNA")[0].external_id, "Q42")
                 self.assertEqual(store.find_entities("Douglas")[0].external_id, "Q42")
+                self.assertEqual(store.find_entities("Douglas", exact=True), [])
+                self.assertEqual(store.find_entities("DNA", exact=True)[0].external_id, "Q42")
+                self.assertEqual(store.find_entities("Douglas Adams", language="en")[0].external_id, "Q42")
+                self.assertEqual(store.find_entities("Douglas Adams", language="la"), [])
 
                 claims = store.get_claims(e1.id, predicates=["P19"])
                 self.assertEqual(len(claims), 1)

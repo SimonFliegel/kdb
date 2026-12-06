@@ -218,6 +218,7 @@ class WikidataSource(DataSource):
                     description=description,
                     aliases=aliases,
                     language=lang,
+                    url=f"http://www.wikidata.org/entity/{ext_id}",
                     metadata={"wikidata_type": item.get("type", "item")},
                 )
 

@@ -77,14 +77,43 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertEqual(json.loads(out)["status"], "contradicted")
 
-            # 4. Lookup with claims
+            # 4. Lookup with claims, url, --exact, and --language
             rc, out = _run_cli(
-                ["lookup", "--db", str(db_path), "--json", "--claims", "Douglas Adams"]
+                ["lookup", "--db", str(db_path), "--json", "--claims", "--exact", "--language", "en", "Douglas Adams"]
             )
             self.assertEqual(rc, 0)
             lookup_out = json.loads(out)
             self.assertEqual(lookup_out[0]["external_id"], "Q42")
+            self.assertEqual(lookup_out[0]["url"], "http://www.wikidata.org/entity/Q42")
             self.assertEqual(len(lookup_out[0]["claims"]), 4)
+
+            # Fuzzy query with --exact returns empty
+            rc, out = _run_cli(
+                ["lookup", "--db", str(db_path), "--json", "--exact", "Douglas"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out), [])
+
+            # 4b. Batch-lookup from JSONL file
+            lookup_batch_file = Path(tmp) / "lookups.jsonl"
+            lookup_batch_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"query": "DNA", "exact": True}),
+                        json.dumps({"query": "Douglas", "exact": True}),
+                        json.dumps({"query": "Paris", "language": "en"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rc, out = _run_cli(["batch-lookup", "--db", str(db_path), str(lookup_batch_file)])
+            self.assertEqual(rc, 0)
+            bl_lines = [json.loads(line) for line in out.strip().splitlines()]
+            self.assertEqual(len(bl_lines), 3)
+            self.assertEqual(bl_lines[0]["entities"][0]["external_id"], "Q42")
+            self.assertEqual(bl_lines[1]["entities"], [])
+            self.assertEqual(bl_lines[2]["entities"][0]["external_id"], "Q90")
 
             # 5. Batch-check from JSONL file
             batch_file = Path(tmp) / "queries.jsonl"

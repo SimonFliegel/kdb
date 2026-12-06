@@ -21,6 +21,7 @@ class TestWikidataSource(unittest.TestCase):
         q42, q42_claims = records[0]
         self.assertEqual(q42.id, "wikidata:Q42")
         self.assertEqual(q42.label, "Douglas Adams")
+        self.assertEqual(q42.url, "http://www.wikidata.org/entity/Q42")
         self.assertIn("DNA", q42.aliases)
 
         preds = {c.predicate: c for c in q42_claims}

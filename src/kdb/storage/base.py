@@ -38,6 +38,9 @@ class KnowledgeStore(ABC):
         query: str,
         source: str | None = None,
         limit: int = 10,
+        *,
+        exact: bool = False,
+        language: str | None = None,
     ) -> list[Entity]:
         """Resolve an entity by canonical ID, external ID, label, alias, or text search."""
 

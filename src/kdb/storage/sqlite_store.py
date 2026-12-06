@@ -50,6 +50,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 label_norm TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
                 language TEXT NOT NULL DEFAULT 'en',
+                url TEXT,
                 metadata_json TEXT NOT NULL DEFAULT '{}'
             );
 
@@ -103,6 +104,13 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             CREATE INDEX IF NOT EXISTS idx_claims_source ON claims(source);
             """
         )
+        # Lightweight migration for existing databases created before `url` existed
+        cols = {
+            row["name"]
+            for row in self.conn.execute("PRAGMA table_info(entities)").fetchall()
+        }
+        if "url" not in cols:
+            self.conn.execute("ALTER TABLE entities ADD COLUMN url TEXT")
         self.conn.commit()
 
     def close(self) -> None:
@@ -135,8 +143,8 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     """
                     INSERT OR REPLACE INTO entities (
                         id, source, external_id, label, label_norm,
-                        description, language, metadata_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        description, language, url, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -147,6 +155,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                             _norm(e.label),
                             e.description,
                             e.language,
+                            e.url,
                             json.dumps(e.metadata, ensure_ascii=False),
                         )
                         for e in entities
@@ -234,6 +243,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 description=row["description"],
                 aliases=aliases_by_id.get(row["id"], []),
                 language=row["language"],
+                url=row["url"],
                 metadata=json.loads(row["metadata_json"]),
             )
             for row in rows
@@ -252,6 +262,9 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         query: str,
         source: str | None = None,
         limit: int = 10,
+        *,
+        exact: bool = False,
+        language: str | None = None,
     ) -> list[Entity]:
         q_raw = query.strip()
         if not q_raw:
@@ -269,14 +282,28 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     if len(collected_rows) >= limit:
                         return
 
-        src_clause = " AND source = ?" if source else ""
-        src_params: tuple[Any, ...] = (source,) if source else ()
+        filter_clauses: list[str] = []
+        filter_params: list[Any] = []
+        if source:
+            filter_clauses.append("source = ?")
+            filter_params.append(source)
+        if language:
+            filter_clauses.append("language = ?")
+            filter_params.append(language)
+        extra_where = (" AND " + " AND ".join(filter_clauses)) if filter_clauses else ""
+
+        join_clauses: list[str] = []
+        if source:
+            join_clauses.append("e.source = ?")
+        if language:
+            join_clauses.append("e.language = ?")
+        join_where = (" AND " + " AND ".join(join_clauses)) if join_clauses else ""
 
         # 1. Exact canonical ID match
         _add_rows(
             self.conn.execute(
-                f"SELECT * FROM entities WHERE id = ?{src_clause} LIMIT ?",
-                (q_raw, *src_params, limit),
+                f"SELECT * FROM entities WHERE id = ?{extra_where} LIMIT ?",
+                (q_raw, *filter_params, limit),
             ).fetchall()
         )
         if len(collected_rows) >= limit:
@@ -285,8 +312,8 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         # 2. Exact external ID match (e.g. "Q42")
         _add_rows(
             self.conn.execute(
-                f"SELECT * FROM entities WHERE external_id = ?{src_clause} LIMIT ?",
-                (q_raw, *src_params, limit),
+                f"SELECT * FROM entities WHERE external_id = ?{extra_where} LIMIT ?",
+                (q_raw, *filter_params, limit),
             ).fetchall()
         )
         if len(collected_rows) >= limit:
@@ -295,45 +322,43 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         # 3. Exact normalized label match
         _add_rows(
             self.conn.execute(
-                f"SELECT * FROM entities WHERE label_norm = ?{src_clause} LIMIT ?",
-                (q_norm, *src_params, limit),
+                f"SELECT * FROM entities WHERE label_norm = ?{extra_where} LIMIT ?",
+                (q_norm, *filter_params, limit),
             ).fetchall()
         )
         if len(collected_rows) >= limit:
             return self._hydrate_entities(collected_rows[:limit])
 
         # 4. Exact normalized alias match
-        alias_src_clause = " AND e.source = ?" if source else ""
         _add_rows(
             self.conn.execute(
                 f"""
                 SELECT e.* FROM entities e
                 JOIN entity_aliases a ON a.entity_id = e.id
-                WHERE a.alias_norm = ?{alias_src_clause}
+                WHERE a.alias_norm = ?{join_where}
                 LIMIT ?
                 """,
-                (q_norm, *src_params, limit),
+                (q_norm, *filter_params, limit),
             ).fetchall()
         )
-        if len(collected_rows) >= limit:
+        if exact or len(collected_rows) >= limit:
             return self._hydrate_entities(collected_rows[:limit])
 
         # 5. FTS5 search fallback for partial/fuzzy queries
         tokens = _FTS_TOKEN_RE.findall(q_raw)
         if tokens:
             fts_query = " ".join(f'"{t}"*' for t in tokens)
-            fts_src_clause = " AND e.source = ?" if source else ""
             try:
                 _add_rows(
                     self.conn.execute(
                         f"""
                         SELECT e.* FROM entities_fts f
                         JOIN entities e ON e.id = f.entity_id
-                        WHERE entities_fts MATCH ?{fts_src_clause}
+                        WHERE entities_fts MATCH ?{join_where}
                         ORDER BY rank
                         LIMIT ?
                         """,
-                        (fts_query, *src_params, limit),
+                        (fts_query, *filter_params, limit),
                     ).fetchall()
                 )
             except sqlite3.OperationalError:

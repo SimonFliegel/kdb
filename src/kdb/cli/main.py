@@ -97,7 +97,13 @@ def _cmd_batch_check(args: argparse.Namespace, settings: Settings) -> int:
 
 def _cmd_lookup(args: argparse.Namespace, settings: Settings) -> int:
     with SQLiteKnowledgeStore(settings.db_path) as store:
-        entities = store.find_entities(args.query, source=args.source, limit=args.limit)
+        entities = store.find_entities(
+            args.query,
+            source=args.source,
+            limit=args.limit,
+            exact=args.exact,
+            language=args.language,
+        )
         payload: list[dict[str, Any]] = []
         for ent in entities:
             entry = ent.to_dict()
@@ -117,6 +123,8 @@ def _cmd_lookup(args: argparse.Namespace, settings: Settings) -> int:
             print(f"- {entry['label']} [{entry['id']}]{aliases}")
             if entry["description"]:
                 print(f"  {entry['description']}")
+            if entry.get("url"):
+                print(f"  url: {entry['url']}")
             if args.claims:
                 for claim in entry.get("claims", []):
                     pred = (
@@ -125,6 +133,63 @@ def _cmd_lookup(args: argparse.Namespace, settings: Settings) -> int:
                         else claim["predicate"]
                     )
                     print(f"    {pred} -> {claim['object_value']}")
+    return 0
+
+
+def _cmd_batch_lookup(args: argparse.Namespace, settings: Settings) -> int:
+    stream = sys.stdin if args.input == "-" else Path(args.input).open("r", encoding="utf-8")
+    try:
+        with SQLiteKnowledgeStore(settings.db_path) as store:
+            for line_no, raw_line in enumerate(stream, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    print(f"Invalid JSON on line {line_no}: {exc}", file=sys.stderr)
+                    return 1
+
+                if not isinstance(obj, dict) or "query" not in obj:
+                    print(
+                        f"Line {line_no} must be a JSON object with a 'query' field.",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                query_text = str(obj["query"])
+                src = obj.get("source", args.source)
+                limit = int(obj.get("limit", args.limit))
+                exact = bool(obj.get("exact", args.exact))
+                language = obj.get("language", args.language)
+                include_claims = bool(obj.get("claims", args.claims))
+
+                entities = store.find_entities(
+                    query_text,
+                    source=src,
+                    limit=limit,
+                    exact=exact,
+                    language=language,
+                )
+                ent_payload: list[dict[str, Any]] = []
+                for ent in entities:
+                    entry = ent.to_dict()
+                    if include_claims:
+                        entry["claims"] = [
+                            c.to_dict() for c in store.get_claims(ent.id, source=src)
+                        ]
+                    ent_payload.append(entry)
+
+                print(
+                    json.dumps(
+                        {"query": query_text, "entities": ent_payload},
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
+    finally:
+        if stream is not sys.stdin:
+            stream.close()
     return 0
 
 
@@ -309,9 +374,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_lookup.add_argument("query", help="Entity ID, name, or search text")
     p_lookup.add_argument("--source", default=None, help="Filter by data source")
+    p_lookup.add_argument("--language", default=None, help="Filter by entity language (e.g. en, de)")
+    p_lookup.add_argument("--exact", action="store_true", help="Only return exact ID/label/alias matches (skip FTS5 fuzzy search)")
     p_lookup.add_argument("--limit", type=int, default=5, help="Max results (default: 5)")
     p_lookup.add_argument("--claims", action="store_true", help="Include stored claims")
     p_lookup.set_defaults(func=_cmd_lookup)
+
+    # kdb batch-lookup
+    p_batch_lookup = sub.add_parser(
+        "batch-lookup",
+        parents=[common],
+        help="Stream JSONL entity lookups from a file or stdin ('-')",
+    )
+    p_batch_lookup.add_argument("input", help="Path to JSONL file or '-' for stdin")
+    p_batch_lookup.add_argument("--source", default=None, help="Default source filter")
+    p_batch_lookup.add_argument("--language", default=None, help="Default language filter")
+    p_batch_lookup.add_argument("--exact", action="store_true", help="Default exact-match mode")
+    p_batch_lookup.add_argument("--limit", type=int, default=5, help="Default max results per query (default: 5)")
+    p_batch_lookup.add_argument("--claims", action="store_true", help="Include stored claims by default")
+    p_batch_lookup.set_defaults(func=_cmd_batch_lookup)
 
     # kdb ingest
     p_ingest = sub.add_parser(
