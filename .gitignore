@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.env
+
+# Local databases and downloaded dumps
+*.db
+*.db-wal
+*.db-shm
+*.db.staging
+dumps/
+data/*.bz2
+data/*.gz
