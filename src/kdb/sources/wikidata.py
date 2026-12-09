@@ -5,9 +5,22 @@ from __future__ import annotations
 import bz2
 import gzip
 import json
+import shutil
+import subprocess
+from collections import deque
 from collections.abc import Iterator
+from concurrent.futures import Future, ProcessPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
+
+try:
+    import orjson as _orjson
+
+    def _json_loads(raw: str) -> Any:
+        return _orjson.loads(raw)
+except ImportError:
+    _json_loads = json.loads
 
 from kdb.models import Claim, Entity, make_entity_id
 from kdb.sources.base import DataSource, IngestOptions
@@ -59,14 +72,82 @@ COMMON_PID_TO_LABEL: dict[str, str] = {
     pid: label for label, pid in reversed(list(COMMON_WIKIDATA_PREDICATES.items()))
 }
 
+# Wikidata P31 (instance of) classes representing Wikimedia navigation/plumbing pages
+# rather than real-world entities. Excluded by default unless include_meta=True.
+WIKIMEDIA_META_P31_IDS: frozenset[str] = frozenset(
+    {
+        "Q4167410",   # Wikimedia disambiguation page
+        "Q22808320",  # Wikimedia human name disambiguation page
+        "Q4167836",   # Wikimedia category
+        "Q15407973",  # Wikimedia disambiguation category
+        "Q11266439",  # Wikimedia template
+        "Q15184295",  # Wikimedia module
+        "Q14204246",  # Wikimedia project page
+        "Q19842659",  # Wikimedia user language template
+    }
+)
 
-def _open_dump(path: Path) -> IO[str]:
+
+def _is_wikimedia_meta_item(raw_claims: Any) -> bool:
+    if not isinstance(raw_claims, dict):
+        return False
+    p31_stmts = raw_claims.get("P31")
+    if not isinstance(p31_stmts, list):
+        return False
+    for stmt in p31_stmts:
+        if stmt.get("rank") == "deprecated":
+            continue
+        mainsnak = stmt.get("mainsnak")
+        if not isinstance(mainsnak, dict):
+            continue
+        datavalue = mainsnak.get("datavalue")
+        if not isinstance(datavalue, dict):
+            continue
+        val = datavalue.get("value")
+        if isinstance(val, dict) and val.get("id") in WIKIMEDIA_META_P31_IDS:
+            return True
+    return False
+
+
+@contextmanager
+def _open_dump(path: Path) -> Iterator[Iterator[str]]:
     suffix = path.suffix.lower()
     if suffix == ".bz2":
-        return bz2.open(path, mode="rt", encoding="utf-8")
+        # Prefer multi-core (lbzip2/pbzip2) or out-of-process bzip2 so decompression
+        # runs on a separate CPU core from JSON parsing and SQLite writes.
+        for tool in ("lbzip2", "pbzip2", "bzip2"):
+            exe = shutil.which(tool)
+            if exe:
+                proc = subprocess.Popen(
+                    [exe, "-dc", str(path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    bufsize=1024 * 1024,
+                )
+                assert proc.stdout is not None
+                try:
+                    yield proc.stdout
+                finally:
+                    proc.stdout.close()
+                    if proc.poll() is None:
+                        proc.terminate()
+                    proc.wait()
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+                return
+        with bz2.open(path, mode="rt", encoding="utf-8") as fh:
+            yield fh
+        return
+
     if suffix == ".gz":
-        return gzip.open(path, mode="rt", encoding="utf-8")
-    return path.open(mode="rt", encoding="utf-8")
+        with gzip.open(path, mode="rt", encoding="utf-8") as fh:
+            yield fh
+        return
+
+    with path.open(mode="rt", encoding="utf-8") as fh:
+        yield fh
 
 
 def _pick_lang_value(mapping: dict[str, Any], language: str) -> tuple[str, str]:
@@ -156,6 +237,111 @@ def _select_best_rank_statements(statements: list[dict[str, Any]]) -> list[dict[
     return [s for s in statements if s.get("rank", "normal") != "deprecated"]
 
 
+def _parse_wikidata_line(
+    raw_line: str,
+    source_name: str,
+    language: str,
+    allowed_props: frozenset[str] | None,
+    require_label: bool = False,
+    include_meta: bool = False,
+) -> tuple[Entity, list[Claim]] | None:
+    line = raw_line.strip()
+    if not line or line in ("[", "]"):
+        return None
+    if line.endswith(","):
+        line = line[:-1]
+
+    item = _json_loads(line)
+    if not isinstance(item, dict) or "id" not in item:
+        return None
+
+    labels = item.get("labels") or {}
+    if require_label and language not in labels:
+        return None
+
+    raw_claims = item.get("claims")
+    if not include_meta and _is_wikimedia_meta_item(raw_claims):
+        return None
+
+    ext_id = str(item["id"])
+    entity_id = make_entity_id(source_name, ext_id)
+    label, lang = _pick_lang_value(labels, language)
+    if not label:
+        label = ext_id
+    description, _ = _pick_lang_value(item.get("descriptions") or {}, language)
+    aliases = _pick_aliases(item.get("aliases") or {}, language)
+
+    sitelinks = item.get("sitelinks")
+    popularity = len(sitelinks) if isinstance(sitelinks, dict) else 0
+
+    entity = Entity(
+        id=entity_id,
+        source=source_name,
+        external_id=ext_id,
+        label=label,
+        description=description,
+        aliases=aliases,
+        language=lang,
+        url=f"http://www.wikidata.org/entity/{ext_id}",
+        popularity=popularity,
+        metadata={"wikidata_type": item.get("type", "item")},
+    )
+
+    claims: list[Claim] = []
+    if isinstance(raw_claims, dict) and raw_claims:
+        if allowed_props is not None:
+            prop_items = (
+                (prop_id, raw_claims[prop_id])
+                for prop_id in allowed_props
+                if prop_id in raw_claims
+            )
+        else:
+            prop_items = ((str(k).upper(), v) for k, v in raw_claims.items())
+
+        for prop_upper, statements in prop_items:
+            if not isinstance(statements, list):
+                continue
+            for stmt in _select_best_rank_statements(statements):
+                mainsnak = stmt.get("mainsnak")
+                if not isinstance(mainsnak, dict):
+                    continue
+                extracted = _extract_datavalue(mainsnak, source_name)
+                if extracted is None:
+                    continue
+                obj_id, obj_value, datatype = extracted
+                claims.append(
+                    Claim(
+                        subject_id=entity_id,
+                        predicate=prop_upper,
+                        predicate_label=COMMON_PID_TO_LABEL.get(prop_upper),
+                        object_id=obj_id,
+                        object_value=obj_value,
+                        datatype=datatype,
+                        source=source_name,
+                    )
+                )
+
+    return entity, claims
+
+
+def _parse_wikidata_chunk(
+    lines: list[str],
+    source_name: str,
+    language: str,
+    allowed_props: frozenset[str] | None,
+    require_label: bool,
+    include_meta: bool,
+) -> list[tuple[Entity, list[Claim]]]:
+    out: list[tuple[Entity, list[Claim]]] = []
+    for raw_line in lines:
+        parsed = _parse_wikidata_line(
+            raw_line, source_name, language, allowed_props, require_label, include_meta
+        )
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
 class WikidataSource(DataSource):
     """Wikidata JSON dump source supporting .json, .json.gz, and .json.bz2."""
 
@@ -184,74 +370,77 @@ class WikidataSource(DataSource):
     ) -> Iterator[tuple[Entity, list[Claim]]]:
         opts = options or IngestOptions()
         allowed_props = (
-            {p.upper() for p in opts.properties} if opts.properties else None
+            frozenset(p.upper() for p in opts.properties) if opts.properties else None
         )
         yielded = 0
 
-        with _open_dump(dump_path) as fh:
+        if opts.workers <= 1:
+            with _open_dump(dump_path) as fh:
+                for raw_line in fh:
+                    parsed = _parse_wikidata_line(
+                        raw_line,
+                        self.name,
+                        opts.language,
+                        allowed_props,
+                        opts.require_label,
+                        opts.include_meta,
+                    )
+                    if parsed is None:
+                        continue
+                    yield parsed
+                    yielded += 1
+                    if opts.max_entities is not None and yielded >= opts.max_entities:
+                        break
+            return
+
+        chunk_size = 4000
+        max_in_flight = max(opts.workers * 3, 4)
+
+        with _open_dump(dump_path) as fh, ProcessPoolExecutor(
+            max_workers=opts.workers
+        ) as executor:
+            pending: deque[Future[list[tuple[Entity, list[Claim]]]]] = deque()
+            chunk: list[str] = []
+
+            def _submit(lines_batch: list[str]) -> None:
+                pending.append(
+                    executor.submit(
+                        _parse_wikidata_chunk,
+                        lines_batch,
+                        self.name,
+                        opts.language,
+                        allowed_props,
+                        opts.require_label,
+                        opts.include_meta,
+                    )
+                )
+
+            stop_reading = False
             for raw_line in fh:
-                line = raw_line.strip()
-                if not line or line in ("[", "]"):
-                    continue
-                if line.endswith(","):
-                    line = line[:-1]
+                chunk.append(raw_line)
+                if len(chunk) >= chunk_size:
+                    _submit(chunk)
+                    chunk = []
 
-                item = json.loads(line)
-                if not isinstance(item, dict) or "id" not in item:
-                    continue
-
-                ext_id = str(item["id"])
-                entity_id = make_entity_id(self.name, ext_id)
-                label, lang = _pick_lang_value(item.get("labels", {}), opts.language)
-                if not label:
-                    label = ext_id
-                description, _ = _pick_lang_value(
-                    item.get("descriptions", {}), opts.language
-                )
-                aliases = _pick_aliases(item.get("aliases", {}), opts.language)
-
-                entity = Entity(
-                    id=entity_id,
-                    source=self.name,
-                    external_id=ext_id,
-                    label=label,
-                    description=description,
-                    aliases=aliases,
-                    language=lang,
-                    url=f"http://www.wikidata.org/entity/{ext_id}",
-                    metadata={"wikidata_type": item.get("type", "item")},
-                )
-
-                claims: list[Claim] = []
-                raw_claims = item.get("claims", {})
-                if isinstance(raw_claims, dict):
-                    for prop_id, statements in raw_claims.items():
-                        prop_upper = str(prop_id).upper()
-                        if allowed_props and prop_upper not in allowed_props:
-                            continue
-                        if not isinstance(statements, list):
-                            continue
-                        for stmt in _select_best_rank_statements(statements):
-                            mainsnak = stmt.get("mainsnak")
-                            if not isinstance(mainsnak, dict):
-                                continue
-                            extracted = _extract_datavalue(mainsnak, self.name)
-                            if extracted is None:
-                                continue
-                            obj_id, obj_value, datatype = extracted
-                            claims.append(
-                                Claim(
-                                    subject_id=entity_id,
-                                    predicate=prop_upper,
-                                    predicate_label=COMMON_PID_TO_LABEL.get(prop_upper),
-                                    object_id=obj_id,
-                                    object_value=obj_value,
-                                    datatype=datatype,
-                                    source=self.name,
-                                )
-                            )
-
-                yield entity, claims
-                yielded += 1
-                if opts.max_entities is not None and yielded >= opts.max_entities:
+                while len(pending) >= max_in_flight:
+                    for item in pending.popleft().result():
+                        yield item
+                        yielded += 1
+                        if opts.max_entities is not None and yielded >= opts.max_entities:
+                            stop_reading = True
+                            break
+                    if stop_reading:
+                        break
+                if stop_reading:
                     break
+
+            if not stop_reading and chunk:
+                _submit(chunk)
+
+            while not stop_reading and pending:
+                for item in pending.popleft().result():
+                    yield item
+                    yielded += 1
+                    if opts.max_entities is not None and yielded >= opts.max_entities:
+                        stop_reading = True
+                        break

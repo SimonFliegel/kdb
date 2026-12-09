@@ -48,3 +48,35 @@ class TestWikidataSource(unittest.TestCase):
         self.assertEqual(len(records), 2)
         _, claims_q42 = records[0]
         self.assertEqual([c.predicate for c in claims_q42], ["P19"])
+
+    def test_parallel_workers_and_require_label(self) -> None:
+        source = WikidataSource()
+        opts = IngestOptions(workers=2, require_label=True)
+        records = list(source.stream_entities(SAMPLE_DUMP, options=opts))
+        self.assertEqual(len(records), 8)
+        self.assertEqual(records[0][0].id, "wikidata:Q42")
+
+        records_missing = list(
+            source.stream_entities(
+                SAMPLE_DUMP, options=IngestOptions(language="la", require_label=True)
+            )
+        )
+        self.assertEqual(records_missing, [])
+
+    def test_skips_wikimedia_meta_items_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "meta.json"
+            dump.write_text(
+                '[\n'
+                '{"type":"item","id":"Q2819168","labels":{"en":{"language":"en","value":"AFQ"}},'
+                '"descriptions":{"en":{"language":"en","value":"Wikimedia disambiguation page"}},'
+                '"claims":{"P31":[{"rank":"normal","mainsnak":{"snaktype":"value","property":"P31",'
+                '"datavalue":{"type":"wikibase-entityid","value":{"id":"Q4167410"}}}}]}}\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            source = WikidataSource()
+            self.assertEqual(list(source.stream_entities(dump)), [])
+            included = list(source.stream_entities(dump, options=IngestOptions(include_meta=True)))
+            self.assertEqual(len(included), 1)
+            self.assertEqual(included[0][0].external_id, "Q2819168")

@@ -28,6 +28,8 @@ def ingest_file(
     *,
     options: IngestOptions | None = None,
     replace_source: bool = True,
+    bulk_load: bool | None = None,
+    skip_fts: bool = False,
     batch_size: int = 1000,
     version: str | None = None,
     progress_callback: ProgressCallback | None = None,
@@ -40,28 +42,37 @@ def ingest_file(
     if replace_source:
         store.clear_source(source.name)
 
+    use_bulk = replace_source if bulk_load is None else bulk_load
     entity_batch: list[Entity] = []
     claim_batch: list[Claim] = []
     total_entities = 0
     total_claims = 0
 
-    for entity, claims in source.stream_entities(dump_path, options=options):
-        entity_batch.append(entity)
-        claim_batch.extend(claims)
-        total_entities += 1
-        total_claims += len(claims)
+    if use_bulk:
+        store.begin_bulk_load(skip_fts=skip_fts)
+    try:
+        for entity, claims in source.stream_entities(dump_path, options=options):
+            entity_batch.append(entity)
+            claim_batch.extend(claims)
+            total_entities += 1
+            total_claims += len(claims)
 
-        if len(entity_batch) >= batch_size:
+            if len(entity_batch) >= batch_size:
+                store.upsert_batch(entity_batch, claim_batch)
+                entity_batch.clear()
+                claim_batch.clear()
+                if progress_callback:
+                    progress_callback(total_entities, total_claims)
+
+        if entity_batch or claim_batch:
             store.upsert_batch(entity_batch, claim_batch)
-            entity_batch.clear()
-            claim_batch.clear()
             if progress_callback:
                 progress_callback(total_entities, total_claims)
-
-    if entity_batch or claim_batch:
-        store.upsert_batch(entity_batch, claim_batch)
-        if progress_callback:
-            progress_callback(total_entities, total_claims)
+    finally:
+        if use_bulk:
+            store.end_bulk_load()
+        else:
+            store.analyze()
 
     info = SourceInfo(
         name=source.name,
@@ -90,6 +101,7 @@ def update_source(
     options: IngestOptions | None = None,
     batch_size: int = 1000,
     atomic: bool = True,
+    skip_fts: bool = False,
     version: str | None = None,
     progress_callback: ProgressCallback | None = None,
 ) -> SourceInfo:
@@ -111,6 +123,7 @@ def update_source(
                 resolved_dump,
                 options=options,
                 replace_source=True,
+                skip_fts=skip_fts,
                 batch_size=batch_size,
                 version=version,
                 progress_callback=progress_callback,
@@ -138,6 +151,7 @@ def update_source(
                 resolved_dump,
                 options=options,
                 replace_source=True,
+                skip_fts=skip_fts,
                 batch_size=batch_size,
                 version=version,
                 progress_callback=progress_callback,

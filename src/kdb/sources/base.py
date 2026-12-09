@@ -25,6 +25,9 @@ class IngestOptions:
     language: str = "en"
     properties: set[str] | None = None
     max_entities: int | None = None
+    workers: int = 1
+    require_label: bool = False
+    include_meta: bool = False
     extra: dict[str, object] = field(default_factory=dict)
 
 
