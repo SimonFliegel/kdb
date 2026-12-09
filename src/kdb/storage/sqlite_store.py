@@ -14,9 +14,77 @@ from kdb.storage.base import KnowledgeStore
 
 _FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
+_SECONDARY_INDEX_NAMES = (
+    # Legacy single-column names (dropped during bulk load if present)
+    "idx_entities_external",
+    "idx_entities_label_norm",
+    "idx_aliases_norm",
+    # Composite lookup indexes (high-selectivity key first)
+    "idx_entities_external_src_lang",
+    "idx_entities_label_norm_src_lang",
+    "idx_entities_source",
+    "idx_aliases_norm_src",
+    "idx_aliases_source",
+    "idx_claims_subject_pred",
+    "idx_claims_subject_pred_lbl",
+    "idx_claims_source",
+)
+
+_SECONDARY_INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_entities_external_src_lang ON entities(external_id, source, language);
+CREATE INDEX IF NOT EXISTS idx_entities_label_norm_src_lang ON entities(label_norm, source, language);
+CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(source);
+CREATE INDEX IF NOT EXISTS idx_aliases_norm_src ON entity_aliases(alias_norm, source, entity_id);
+CREATE INDEX IF NOT EXISTS idx_aliases_source ON entity_aliases(source);
+CREATE INDEX IF NOT EXISTS idx_claims_subject_pred ON claims(subject_id, predicate_norm);
+CREATE INDEX IF NOT EXISTS idx_claims_subject_pred_lbl ON claims(subject_id, predicate_label_norm);
+CREATE INDEX IF NOT EXISTS idx_claims_source ON claims(source);
+"""
+
 
 def _norm(text: str) -> str:
     return " ".join(text.strip().lower().split())
+
+
+def _numeric_id_sort_value(external_id: str) -> int:
+    """Extract numeric portion of IDs like 'Q90' -> 90 for fallback popularity ranking."""
+    if len(external_id) > 1 and external_id[0] in ("Q", "P", "L") and external_id[1:].isdigit():
+        return int(external_id[1:])
+    if external_id.isdigit():
+        return int(external_id)
+    return 10**18
+
+
+_META_DESCRIPTIONS: frozenset[str] = frozenset(
+    {
+        "wikimedia disambiguation page",
+        "wikipedia disambiguation page",
+        "wikimedia human name disambiguation page",
+        "wikimedia category",
+        "wikimedia disambiguation category",
+        "wikimedia template",
+        "wikimedia module",
+        "wikimedia project page",
+        "wikimedia user language template",
+    }
+)
+
+
+def _is_meta_entity_row(row: sqlite3.Row) -> bool:
+    """Return True if a row represents Wikimedia navigation/plumbing rather than a real entity."""
+    desc = _norm(row["description"] or "")
+    if not desc:
+        return False
+    if desc in _META_DESCRIPTIONS:
+        return True
+    return desc.startswith(("wikimedia disambiguation", "wikipedia disambiguation"))
+
+
+def _row_popularity_key(row: sqlite3.Row) -> tuple[int, int, int]:
+    """Rank candidate rows: higher popularity (sitelinks) first, then has description, then lower Q-ID."""
+    popularity = int(row["popularity"] or 0)
+    has_desc = 1 if (row["description"] or "").strip() else 0
+    return (-popularity, -has_desc, _numeric_id_sort_value(row["external_id"]))
 
 
 class SQLiteKnowledgeStore(KnowledgeStore):
@@ -25,6 +93,8 @@ class SQLiteKnowledgeStore(KnowledgeStore):
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self._conn: sqlite3.Connection | None = None
+        self._in_bulk_load = False
+        self._skip_fts = False
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -51,6 +121,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 description TEXT NOT NULL DEFAULT '',
                 language TEXT NOT NULL DEFAULT 'en',
                 url TEXT,
+                popularity INTEGER NOT NULL DEFAULT 0,
                 metadata_json TEXT NOT NULL DEFAULT '{}'
             );
 
@@ -93,24 +164,20 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 label,
                 aliases_text
             );
-
-            CREATE INDEX IF NOT EXISTS idx_entities_external ON entities(external_id);
-            CREATE INDEX IF NOT EXISTS idx_entities_label_norm ON entities(label_norm);
-            CREATE INDEX IF NOT EXISTS idx_entities_source ON entities(source);
-            CREATE INDEX IF NOT EXISTS idx_aliases_norm ON entity_aliases(alias_norm);
-            CREATE INDEX IF NOT EXISTS idx_aliases_source ON entity_aliases(source);
-            CREATE INDEX IF NOT EXISTS idx_claims_subject_pred ON claims(subject_id, predicate_norm);
-            CREATE INDEX IF NOT EXISTS idx_claims_subject_pred_lbl ON claims(subject_id, predicate_label_norm);
-            CREATE INDEX IF NOT EXISTS idx_claims_source ON claims(source);
             """
+            + _SECONDARY_INDEXES_SQL
         )
-        # Lightweight migration for existing databases created before `url` existed
+        # Lightweight migrations for existing databases (O(1) metadata-only ALTER TABLE)
         cols = {
             row["name"]
             for row in self.conn.execute("PRAGMA table_info(entities)").fetchall()
         }
         if "url" not in cols:
             self.conn.execute("ALTER TABLE entities ADD COLUMN url TEXT")
+        if "popularity" not in cols:
+            self.conn.execute(
+                "ALTER TABLE entities ADD COLUMN popularity INTEGER NOT NULL DEFAULT 0"
+            )
         self.conn.commit()
 
     def close(self) -> None:
@@ -118,33 +185,83 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             self._conn.close()
             self._conn = None
 
+    def begin_bulk_load(self, *, skip_fts: bool = False) -> None:
+        """Optimize SQLite for massive bulk ingestion by deferring indexes and WAL."""
+        self.initialize()
+        self._in_bulk_load = True
+        self._skip_fts = skip_fts
+        self.conn.execute("PRAGMA foreign_keys = OFF;")
+        self.conn.execute("PRAGMA journal_mode = OFF;")
+        self.conn.execute("PRAGMA synchronous = OFF;")
+        self.conn.execute("PRAGMA temp_store = MEMORY;")
+        self.conn.execute("PRAGMA cache_size = -2000000;")  # ~2 GB page cache
+        with self.conn:
+            for idx_name in _SECONDARY_INDEX_NAMES:
+                self.conn.execute(f"DROP INDEX IF EXISTS {idx_name}")
+
+    def end_bulk_load(self) -> None:
+        """Rebuild secondary indexes and (optionally) FTS5, then restore safe pragmas."""
+        if not self._in_bulk_load:
+            return
+        try:
+            with self.conn:
+                self.conn.executescript(_SECONDARY_INDEXES_SQL)
+                if not self._skip_fts:
+                    self.conn.execute("DELETE FROM entities_fts")
+                    self.conn.execute(
+                        """
+                        INSERT INTO entities_fts (entity_id, source, label, aliases_text)
+                        SELECT
+                            e.id,
+                            e.source,
+                            e.label,
+                            COALESCE(GROUP_CONCAT(a.alias, ' | '), '')
+                        FROM entities e
+                        LEFT JOIN entity_aliases a ON a.entity_id = e.id
+                        GROUP BY e.id
+                        """
+                    )
+                self.conn.execute("ANALYZE;")
+        finally:
+            self._in_bulk_load = False
+            self._skip_fts = False
+            self.conn.execute("PRAGMA journal_mode = WAL;")
+            self.conn.execute("PRAGMA synchronous = NORMAL;")
+            self.conn.execute("PRAGMA foreign_keys = ON;")
+
+    def analyze(self) -> None:
+        """Populate sqlite_stat1 so SQLite picks high-selectivity lookup indexes."""
+        self.conn.execute("ANALYZE;")
+        self.conn.commit()
+
     def upsert_batch(self, entities: Sequence[Entity], claims: Sequence[Claim]) -> None:
         if not entities and not claims:
             return
         with self.conn:
             if entities:
-                entity_ids = [e.id for e in entities]
-                placeholders = ",".join("?" for _ in entity_ids)
-                # Remove previous aliases, FTS rows, and claims for re-ingested entities
-                self.conn.execute(
-                    f"DELETE FROM entity_aliases WHERE entity_id IN ({placeholders})",
-                    entity_ids,
-                )
-                self.conn.execute(
-                    f"DELETE FROM entities_fts WHERE entity_id IN ({placeholders})",
-                    entity_ids,
-                )
-                self.conn.execute(
-                    f"DELETE FROM claims WHERE subject_id IN ({placeholders})",
-                    entity_ids,
-                )
+                if not self._in_bulk_load:
+                    entity_ids = [e.id for e in entities]
+                    placeholders = ",".join("?" for _ in entity_ids)
+                    # Remove previous aliases, FTS rows, and claims for re-ingested entities
+                    self.conn.execute(
+                        f"DELETE FROM entity_aliases WHERE entity_id IN ({placeholders})",
+                        entity_ids,
+                    )
+                    self.conn.execute(
+                        f"DELETE FROM entities_fts WHERE entity_id IN ({placeholders})",
+                        entity_ids,
+                    )
+                    self.conn.execute(
+                        f"DELETE FROM claims WHERE subject_id IN ({placeholders})",
+                        entity_ids,
+                    )
 
                 self.conn.executemany(
                     """
                     INSERT OR REPLACE INTO entities (
                         id, source, external_id, label, label_norm,
-                        description, language, url, metadata_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        description, language, url, popularity, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -156,7 +273,8 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                             e.description,
                             e.language,
                             e.url,
-                            json.dumps(e.metadata, ensure_ascii=False),
+                            e.popularity,
+                            json.dumps(e.metadata, ensure_ascii=False) if e.metadata else "{}",
                         )
                         for e in entities
                     ],
@@ -176,16 +294,17 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                         alias_rows,
                     )
 
-                self.conn.executemany(
-                    """
-                    INSERT INTO entities_fts (entity_id, source, label, aliases_text)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    [
-                        (e.id, e.source, e.label, " | ".join(e.aliases))
-                        for e in entities
-                    ],
-                )
+                if not self._in_bulk_load:
+                    self.conn.executemany(
+                        """
+                        INSERT INTO entities_fts (entity_id, source, label, aliases_text)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        [
+                            (e.id, e.source, e.label, " | ".join(e.aliases))
+                            for e in entities
+                        ],
+                    )
 
             if claims:
                 self.conn.executemany(
@@ -207,7 +326,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                             c.object_value,
                             c.datatype,
                             c.source,
-                            json.dumps(c.qualifiers, ensure_ascii=False),
+                            json.dumps(c.qualifiers, ensure_ascii=False) if c.qualifiers else "{}",
                         )
                         for c in claims
                     ],
@@ -244,6 +363,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 aliases=aliases_by_id.get(row["id"], []),
                 language=row["language"],
                 url=row["url"],
+                popularity=int(row["popularity"] or 0),
                 metadata=json.loads(row["metadata_json"]),
             )
             for row in rows
@@ -265,6 +385,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         *,
         exact: bool = False,
         language: str | None = None,
+        include_meta: bool = False,
     ) -> list[Entity]:
         q_raw = query.strip()
         if not q_raw:
@@ -299,6 +420,10 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             join_clauses.append("e.language = ?")
         join_where = (" AND " + " AND ".join(join_clauses)) if join_clauses else ""
 
+        # Fetch a bounded candidate pool per match tier so we can rank by popularity
+        # (sitelinks when available, else description + lower numeric Q-ID) before slicing.
+        candidate_limit = max(limit * 20, 100)
+
         # 1. Exact canonical ID match
         _add_rows(
             self.conn.execute(
@@ -310,37 +435,59 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             return self._hydrate_entities(collected_rows[:limit])
 
         # 2. Exact external ID match (e.g. "Q42")
-        _add_rows(
-            self.conn.execute(
-                f"SELECT * FROM entities WHERE external_id = ?{extra_where} LIMIT ?",
-                (q_raw, *filter_params, limit),
-            ).fetchall()
-        )
+        ext_rows = self.conn.execute(
+            f"SELECT * FROM entities WHERE external_id = ?{extra_where} LIMIT ?",
+            (q_raw, *filter_params, candidate_limit),
+        ).fetchall()
+        ext_rows.sort(key=_row_popularity_key)
+        _add_rows(ext_rows)
         if len(collected_rows) >= limit:
             return self._hydrate_entities(collected_rows[:limit])
 
-        # 3. Exact normalized label match
-        _add_rows(
-            self.conn.execute(
-                f"SELECT * FROM entities WHERE label_norm = ?{extra_where} LIMIT ?",
-                (q_norm, *filter_params, limit),
-            ).fetchall()
-        )
-        if len(collected_rows) >= limit:
-            return self._hydrate_entities(collected_rows[:limit])
+        # 3 & 4. Merge exact normalized label matches and exact normalized alias matches
+        # before ranking by popularity, so obscure label matches cannot crowd out
+        # famous alias matches (e.g. "Firefox" -> Mozilla Firefox Q698, "SIP" -> Q109133).
+        label_rows = self.conn.execute(
+            f"SELECT * FROM entities WHERE label_norm = ?{extra_where} LIMIT ?",
+            (q_norm, *filter_params, candidate_limit),
+        ).fetchall()
 
-        # 4. Exact normalized alias match
-        _add_rows(
-            self.conn.execute(
-                f"""
-                SELECT e.* FROM entities e
-                JOIN entity_aliases a ON a.entity_id = e.id
-                WHERE a.alias_norm = ?{join_where}
-                LIMIT ?
-                """,
-                (q_norm, *filter_params, limit),
-            ).fetchall()
+        alias_clauses: list[str] = []
+        alias_params: list[Any] = []
+        if source:
+            alias_clauses.append("a.source = ?")
+            alias_params.append(source)
+        if language:
+            alias_clauses.append("e.language = ?")
+            alias_params.append(language)
+        alias_where = (" AND " + " AND ".join(alias_clauses)) if alias_clauses else ""
+
+        alias_rows = self.conn.execute(
+            f"""
+            SELECT e.* FROM entity_aliases a
+            CROSS JOIN entities e ON e.id = a.entity_id
+            WHERE a.alias_norm = ?{alias_where}
+            LIMIT ?
+            """,
+            (q_norm, *alias_params, candidate_limit),
+        ).fetchall()
+
+        merged_by_id: dict[str, tuple[sqlite3.Row, int]] = {}
+        for row in label_rows:
+            if not include_meta and _is_meta_entity_row(row):
+                continue
+            merged_by_id[row["id"]] = (row, 0)  # 0 = label match tie-breaker
+        for row in alias_rows:
+            if not include_meta and _is_meta_entity_row(row):
+                continue
+            if row["id"] not in merged_by_id:
+                merged_by_id[row["id"]] = (row, 1)  # 1 = alias match tie-breaker
+
+        merged_rows = sorted(
+            merged_by_id.values(),
+            key=lambda item: (*_row_popularity_key(item[0]), item[1]),
         )
+        _add_rows([row for row, _ in merged_rows])
         if exact or len(collected_rows) >= limit:
             return self._hydrate_entities(collected_rows[:limit])
 
@@ -349,18 +496,19 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         if tokens:
             fts_query = " ".join(f'"{t}"*' for t in tokens)
             try:
-                _add_rows(
-                    self.conn.execute(
-                        f"""
-                        SELECT e.* FROM entities_fts f
-                        JOIN entities e ON e.id = f.entity_id
-                        WHERE entities_fts MATCH ?{join_where}
-                        ORDER BY rank
-                        LIMIT ?
-                        """,
-                        (fts_query, *filter_params, limit),
-                    ).fetchall()
-                )
+                fts_rows = self.conn.execute(
+                    f"""
+                    SELECT e.* FROM entities_fts f
+                    CROSS JOIN entities e ON e.id = f.entity_id
+                    WHERE entities_fts MATCH ?{join_where}
+                    ORDER BY rank
+                    LIMIT ?
+                    """,
+                    (fts_query, *filter_params, candidate_limit),
+                ).fetchall()
+                if not include_meta:
+                    fts_rows = [r for r in fts_rows if not _is_meta_entity_row(r)]
+                _add_rows(fts_rows)
             except sqlite3.OperationalError:
                 pass
 

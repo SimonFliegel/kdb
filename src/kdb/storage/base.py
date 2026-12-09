@@ -24,6 +24,15 @@ class KnowledgeStore(ABC):
     def upsert_batch(self, entities: Sequence[Entity], claims: Sequence[Claim]) -> None:
         """Insert or update a batch of entities and their claims transactionally."""
 
+    def begin_bulk_load(self, *, skip_fts: bool = False) -> None:
+        """Optional hook to optimize storage for large bulk ingestion (e.g. drop indexes)."""
+
+    def end_bulk_load(self) -> None:
+        """Optional hook to finalize bulk ingestion (e.g. rebuild indexes and FTS)."""
+
+    def analyze(self) -> None:
+        """Optional hook to refresh query-planner cardinality statistics."""
+
     @abstractmethod
     def clear_source(self, source: str) -> None:
         """Remove all entities, claims, and metadata belonging to a specific data source."""
@@ -41,6 +50,7 @@ class KnowledgeStore(ABC):
         *,
         exact: bool = False,
         language: str | None = None,
+        include_meta: bool = False,
     ) -> list[Entity]:
         """Resolve an entity by canonical ID, external ID, label, alias, or text search."""
 
