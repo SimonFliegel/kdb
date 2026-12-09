@@ -45,9 +45,9 @@ def parse_dotenv(path: Path) -> dict[str, str]:
 
 def _discover_dotenv(env_file: str | Path | None = None) -> Path | None:
     if env_file is not None:
-        return Path(env_file)
+        return Path(env_file).expanduser()
     if os.environ.get("KDB_ENV_FILE"):
-        return Path(os.environ["KDB_ENV_FILE"])
+        return Path(os.environ["KDB_ENV_FILE"]).expanduser()
     cwd_env = Path.cwd() / ".env"
     if cwd_env.is_file():
         return cwd_env
@@ -76,6 +76,7 @@ class Settings:
     dumps_dir: Path = DEFAULT_DUMPS_DIR
     default_language: str = "en"
     batch_size: int = 1000
+    workers: int = 1
     default_properties: frozenset[str] | None = None
     wikidata_dump_url: str | None = None
 
@@ -95,10 +96,15 @@ class Settings:
                 return file_env[key]
             return default
 
-        resolved_db = Path(db_path or _get("KDB_DB_PATH", DEFAULT_DB_FILENAME) or DEFAULT_DB_FILENAME)
-        resolved_dumps = Path(_get("KDB_DUMPS_DIR", str(DEFAULT_DUMPS_DIR)) or str(DEFAULT_DUMPS_DIR))
+        resolved_db = Path(
+            db_path or _get("KDB_DB_PATH", DEFAULT_DB_FILENAME) or DEFAULT_DB_FILENAME
+        ).expanduser()
+        resolved_dumps = Path(
+            _get("KDB_DUMPS_DIR", str(DEFAULT_DUMPS_DIR)) or str(DEFAULT_DUMPS_DIR)
+        ).expanduser()
         language = _get("KDB_LANGUAGE", "en") or "en"
         batch_size = int(_get("KDB_BATCH_SIZE", "1000") or "1000")
+        workers = max(1, int(_get("KDB_WORKERS", "1") or "1"))
         default_props = _parse_properties(_get("KDB_WIKIDATA_PROPERTIES"))
         dump_url = _get("KDB_WIKIDATA_DUMP_URL")
 
@@ -107,6 +113,7 @@ class Settings:
             dumps_dir=resolved_dumps,
             default_language=language,
             batch_size=batch_size,
+            workers=workers,
             default_properties=default_props,
             wikidata_dump_url=dump_url,
         )

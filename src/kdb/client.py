@@ -104,6 +104,7 @@ class KnowledgeBase:
         limit: int = 5,
         exact: bool = False,
         language: str | None = None,
+        include_meta: bool = False,
     ) -> list[Entity]:
         """Search entities by canonical ID, external ID, label, alias, or FTS."""
         return self.store.find_entities(
@@ -112,6 +113,7 @@ class KnowledgeBase:
             limit=limit,
             exact=exact,
             language=language,
+            include_meta=include_meta,
         )
 
     def exists(
@@ -121,6 +123,7 @@ class KnowledgeBase:
         source: str | None = None,
         exact: bool = True,
         language: str | None = None,
+        include_meta: bool = False,
     ) -> bool:
         """Check whether an entity/term exists in the knowledge base (useful for pseudo-word checks)."""
         matches = self.store.find_entities(
@@ -129,6 +132,7 @@ class KnowledgeBase:
             limit=5,
             exact=exact,
             language=language,
+            include_meta=include_meta,
         )
         if not matches:
             return False
